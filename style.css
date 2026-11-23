@@ -417,3 +417,7 @@ dialog{box-shadow:0 25px 100px #000d}
 .robot-sprite[data-state="search"]{background-position:0% 100%}
 .robot-sprite[data-state="success"]{background-position:50% 100%}
 .robot-sprite[data-state="fail"]{background-position:100% 100%}
+
+/* A single compact model-status line remains visible even while the camera status changes. */
+.engine-indicator{flex:0 0 auto;min-height:22px;padding:2px 8px 5px;color:#b9e9ff;font-size:12px;font-weight:750;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.engine-indicator[data-status="ready"]{color:#9effb7}.engine-indicator[data-status="failed"]{color:#ffabab}.engine-indicator[data-status="off"]{color:#b6b6c4}

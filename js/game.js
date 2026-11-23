@@ -20,14 +20,14 @@ const OPEN=[
 ].map(a=>({key:a[0],name:a[1],desc:a[2],emoji:a[3],prompt:a[4],group:'확장 탐지 (추가 학습 없음)',kind:'open'}));
 const CLIP=OPEN; // Preserve older selection paths while removing CLIP inference.
 const RECOMMENDED=['pencil','pen','eraser','a4paper','bottle','box','jump_rope','basket','sports ball','shuttlecock','traffic_cone'];
-const DEFAULT={mode:'general',clipMode:'on',openModel:'dino',duration:60,hold:0.65,rerollCount:1,tts:true,sfx:true,sfxVolume:0.68,autoReturn:true,enabled:RECOMMENDED};
-const OPEN_DETECTOR_MODELS={dino:'onnx-community/grounding-dino-tiny-ONNX',owlvit:'Xenova/owlvit-base-patch32'};
-const OPEN_MODEL_LABELS={dino:'Grounding DINO Tiny',owlvit:'OWL-ViT'};
+const DEFAULT={mode:'general',clipMode:'on',openModel:'mobileclip',duration:60,hold:0.65,rerollCount:1,tts:true,sfx:true,sfxVolume:0.68,autoReturn:true,enabled:RECOMMENDED};
+const OPEN_DETECTOR_MODELS={mobileclip:'Xenova/mobileclip_s0'};
+const OPEN_MODEL_LABELS={mobileclip:'MobileCLIP-S0 (경량)'};
 const MIN_SAMPLES=5; // require several distinct views and a negative/background class
 const PREDICTION_STALE_MS=1600;
-const OPEN_CONFIRM_MAX_GAP_MS=30000; // two DISTINCT analyzed video frames; slower CPU models may need more than 7 seconds
+const OPEN_CONFIRM_MAX_GAP_MS=4500; // two DISTINCT analyzed frames of the same object
 const CAMERA_FRAME_TIMEOUT_MS=6500; // Stop a mission when a camera feed freezes
-const INFERENCE_TIMEOUT_MS=30000; // Recover from a stuck inference; model initialization happens before timer start
+const INFERENCE_TIMEOUT_MS=18000; // Recover from a stuck inference; model initialization happens before timer start
 
 let config={...DEFAULT,...safeParse(storage.getItem('detective_config'),{})};
 // Persisted user data is untrusted. A malformed old config must not crash the game.
@@ -37,11 +37,11 @@ if(!['general','custom','hybrid'].includes(config.mode))config.mode='general';
 if(!['on','off'].includes(config.clipMode))config.clipMode='on';
 config.sfx=config.sfx!==false;config.sfxVolume=Math.min(1,Math.max(0,Number.isFinite(+config.sfxVolume)?+config.sfxVolume:.68));
 if(config.catalogVersion!==31){config.enabled=[...RECOMMENDED];config.clipMode='on';config.catalogVersion=31;saveConfig();}
-if(!Object.keys(OPEN_DETECTOR_MODELS).includes(config.openModel))config.openModel='dino';
+if(!Object.keys(OPEN_DETECTOR_MODELS).includes(config.openModel))config.openModel='mobileclip';
 config.duration=Number.isFinite(+config.duration)?Math.min(180,Math.max(15,+config.duration)):60;
 config.hold=Number.isFinite(+config.hold)?Math.min(3,Math.max(.2,+config.hold)):.65;
 config.rerollCount=Number.isFinite(+config.rerollCount)?Math.min(3,Math.max(0,Math.floor(+config.rerollCount))):1;
-const MODEL_READY_TIMEOUT_MS=90000; // large first-time weights may take a while
+const MODEL_READY_TIMEOUT_MS=90000; // first-time model download only
 function withDeadline(task,ms,label){let timer;return Promise.race([task,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(label+' 시간 초과. 인터넷 및 외부 모델 서버 접속을 확인하세요.')),ms)})]).finally(()=>clearTimeout(timer))}
 
 let classes=safeParse(storage.getItem('detective_classes'),[]);if(!Array.isArray(classes))classes=[];classes=classes.filter(c=>c&&typeof c.id==='string'&&typeof c.name==='string');
@@ -49,7 +49,11 @@ let phase='idle',chosen=null,previous=null,remainingRerolls=1,stream=null,camRea
 let lastPred=[],lastCustom=[],lastClip=[],lastInferenceAt=0,detectorReady=false,timerDeadline=0,timerTask=null,detectTask=null,holdStart=0,holdKey='',lastSpeech=0,drawFrame=0,returnTimeout=null,spinTimeout=null,aiBusy=false,loopActive=false,animToken=0,frameCounter=0,confirmedFrames=0;
 let spinTimers=[],spinVersion=0,robotSpeechTimer=null,cameraSession=0,inferenceFailures=0,lastVideoTime=-1,lastPredictedVideoTime=-1,lastFrameHealthyAt=0,activeInferenceSince=0,latestPredictionId=0,lastTrainingFrameAt=0;
 let cameraPromise=null, inferenceJob=null, inferenceStuck=false, modelUnderlying=null;
+let openWorker=null,openPending=new Map(),openSeq=0,openRequestedId='',openFailure=null,openState='idle',openGeneration=0;
 let lastPositiveAt=0; // A long gap cannot count as continuous recognition
+let renderFps=0,frameSample=0,frameSampleAt=performance.now(),lastOpenInferenceMs=0,openPredictionCount=0;
+function recordRenderFps(t){frameSample++;if(t-frameSampleAt>=1200){renderFps=Math.round(frameSample*1000/(t-frameSampleAt));frameSample=0;frameSampleAt=t}requestAnimationFrame(recordRenderFps)}
+requestAnimationFrame(recordRenderFps);
 let timeWarning30=false,timeWarning10=false;
 const isLiveCamera=()=>Boolean(camReady&&stream?.getVideoTracks()?.some(t=>t.readyState==='live')&&$('video').readyState>=2);
 function invalidatePredictions(){++latestPredictionId;lastPred=[];lastCustom=[];lastClip=[];lastInferenceAt=0;holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;}
@@ -110,7 +114,7 @@ function renderMission(){
 
 function pool(){
   const regular=config.mode==='custom'?[]:COCO.filter(o=>config.enabled.includes(o.key));
-  const extensions=config.mode==='custom'||config.clipMode!=='on'?[]:OPEN.filter(o=>config.enabled.includes(o.key));
+  const extensions=config.mode==='custom'||config.clipMode!=='on'||openFailure?[]:OPEN.filter(o=>config.enabled.includes(o.key));
   const backgrounds=knn?.getClassExampleCount()?.['__background__']||0;
   const trained=config.mode==='general'?[]:classes.filter(c=>c.enabled!==false&&(knn?.getClassExampleCount()?.[c.id]||0)>=MIN_SAMPLES&&backgrounds>=MIN_SAMPLES).map(c=>({...c,key:c.id,kind:'custom'}));
   return [...regular,...extensions,...trained];
@@ -158,8 +162,8 @@ function spin(exclude){
    if(win&&win.animate&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
     win.getAnimations().forEach(a=>a.cancel());
     win.animate([
-      {transform:'translateY(-14px)',filter:'blur(2px)',opacity:.77},
-      {transform:'translateY(0)',filter:'blur(0)',opacity:1}
+      {transform:'translateY(-14px)',opacity:.77},
+      {transform:'translateY(0)',opacity:1}
     ],{duration:Math.min(235,delay+65),easing:'cubic-bezier(.2,.75,.3,1)'});
    }
   },elapsed);
@@ -168,6 +172,7 @@ function spin(exclude){
 
  spinTimeout=setTimeout(()=>{
   if(ticket!==spinVersion||phase!=='spinning')return;
+  if(!pool().some(o=>o.key===target.key)){phase='idle';updateButtons();$('feedback').textContent='확장 AI 연결에 실패해 해당 물건은 이번 미션에서 제외됐어요. 다시 뽑아 주세요.';return;}
   chosen=target;renderMission();phase='selection';playSfx('select');
   $('slot').classList.remove('spinning');$('slot').classList.add('slot-landed');
   robot('talk');setSpeech(`이번 미션은 ${chosen.name}! ${chosen.desc}`,true);
@@ -184,7 +189,7 @@ async function startSelection(){
       $('feedback').textContent='직접 학습 자료를 불러오는 중…';
       try{await loadCustom()}catch(e){modelError('직접 학습 AI',e);if(config.mode==='custom')throw e}
     }
-    // Load the large zero-shot model only after the player confirms a mission.
+    // Expanded detector is already preloaded at startup; never load per reel item.
     if(selectionToken!==spinVersion||phase!=='loading-selection')return;
     phase='idle';spin(null);
   }catch(e){
@@ -213,7 +218,7 @@ async function confirm(){
   if(!isLiveCamera()){phase='selection';updateButtons();$('feedback').textContent='카메라가 준비되지 않았습니다. 다시 연결해 주세요.';return}
   phase='playing';playSfx('start');inferenceFailures=0;lastVideoTime=-1;lastPredictedVideoTime=-1;lastFrameHealthyAt=performance.now();holdStart=0;holdKey='';confirmedFrames=0;lastInferenceAt=0;lastPred=[];lastCustom=[];lastClip=[];timerDeadline=performance.now()+config.duration*1000;
   robot('search');setSpeech(`찾을 물건은 ${chosen.name}! 카메라에 보여줘! 시작!`,true);
-  $('feedback').textContent=`찾을 물건: ${chosen.name} · 카메라에 보여줘!`;startTimer();updateButtons();
+  $('feedback').textContent=`찾을 물건: ${chosen.name} · ${chosen.kind==='open'?'화면 중앙에 크게 보여줘!':'카메라에 보여줘!'}`;startTimer();updateButtons();
 }
 function startTimer(){stopTimer();timeWarning30=false;timeWarning10=false;function tick(){if(phase!=='playing')return;if(activeInferenceSince&&performance.now()-activeInferenceSince>INFERENCE_TIMEOUT_MS){pauseForInferenceError('AI 응답이 너무 오래 걸려 미션을 중단했어. 다시 시도해 줘.');return}const t=Math.max(0,Math.ceil((timerDeadline-performance.now())/1000));$('clock').textContent=`${String(Math.floor(t/60)).padStart(2,'0')}:${String(t%60).padStart(2,'0')}`;$('clock').parentElement.classList.toggle('urgent',t<=10);
  if(t>0&&t<=30&&!timeWarning30&&config.duration>35){timeWarning30=true;playSfx('warning30');$('feedback').textContent='⏳ 30초 남았어! 물건을 찾아줘!';setSpeech('30초 남았어! 주변을 잘 찾아봐!',true)}
@@ -291,75 +296,132 @@ async function loadCustom(){
  })();
  try{return await customPromise}catch(e){customPromise=null;mobile=null;knn=null;throw e}
 }
-// Browser-side zero-shot object detection. Each image remains on this device;
-// model weights are fetched from Hugging Face on first use.
+// All expanded objects share ONE model, initialized at page startup rather than per mission.
+// Heavy ONNX downloads + inference run inside a same-origin Web Worker to keep the UI responsive.
 let openLoadedModelId='';
-async function loadClip(){
- const modelId=OPEN_DETECTOR_MODELS[config.openModel]||OPEN_DETECTOR_MODELS.dino;
- if(clip&&openLoadedModelId===modelId)return clip;
- if(clipPromise){
-  // Never reuse a still-loading detector for a different selected model.
-  try{await clipPromise}catch(e){}
-  if(clip&&openLoadedModelId===modelId)return clip;
- }
- clipPromise=(async()=>{
-  $('engineStatus').textContent=`${OPEN_MODEL_LABELS[config.openModel]} 다운로드 중…`;
-  const mod=await import('https://esm.sh/@huggingface/transformers@3.8.1?bundle');
-  const detector=await mod.pipeline('zero-shot-object-detection',modelId,{device:'wasm',dtype:'q8'});
-  if(typeof detector!=='function')throw Error('확장 탐지 모델을 초기화하지 못했습니다');
-  // A previous configuration may have changed while model weights were downloading.
-  if((OPEN_DETECTOR_MODELS[config.openModel]||OPEN_DETECTOR_MODELS.dino)!==modelId){
-   detector.dispose?.();
-   throw Error('모델 설정이 변경되었습니다. 현재 선택한 모델로 다시 시도하세요.');
+function showOpenStatus(message,state='loading'){
+ openState=state;
+ const el=$('openStatus');
+ if(el){el.textContent=message;el.dataset.status=state;el.title=message;}
+}
+function stopOpenWorker(){
+ // Invalidate every previous load, even when the next load uses the same model ID.
+ // Otherwise an old rejected init can destroy a freshly started Worker.
+ ++openGeneration;
+ const w=openWorker;openWorker=null;
+ // Prevent obsolete responses from old workers and never leave a pending call unresolved.
+ for(const rec of openPending.values()){clearTimeout(rec.timer);rec.reject(Error('확장 탐지 엔진이 종료되었습니다.'))}
+ openPending.clear();w?.terminate();
+ clip=null;clipPromise=null;openLoadedModelId='';openRequestedId='';
+}
+function startOpenWorker(){
+ if(openWorker)return openWorker;
+ if(typeof Worker==='undefined')throw Error('브라우저가 백그라운드 AI 실행을 지원하지 않습니다.');
+ const w=new Worker('js/open-detector-worker.js?v=whalebook2',{type:'module',name:'AI 사물탐정 확장탐지'});
+ openWorker=w;
+ const rejectAll=error=>{
+  if(openWorker!==w)return;
+  for(const rec of openPending.values()){clearTimeout(rec.timer);rec.reject(error)}
+  openPending.clear();
+ };
+ w.addEventListener('message',event=>{
+  if(openWorker!==w)return;
+  const data=event.data||{};
+  if(data.type==='progress'){
+   const pct=Number.isFinite(data.loaded)&&Number.isFinite(data.total)&&data.total>0?` ${Math.min(100,Math.round(data.loaded/data.total*100))}%`:'';
+   const stateText=data.status==='host'?data.file:['download','progress'].includes(data.status)?`모델 가중치 다운로드${pct}`:data.status==='initiate'?'모델 파일 연결 중':data.status==='done'?'모델 파일 준비됨':'AI 초기화 중';
+   showOpenStatus(`${OPEN_MODEL_LABELS[config.openModel]||'확장 AI'} · ${stateText}`);
+   return;
   }
-  clip=detector;openLoadedModelId=modelId;
-  $('engineStatus').textContent=`${OPEN_MODEL_LABELS[config.openModel]} 준비 완료`;
+  const rec=openPending.get(data.id);if(!rec)return;
+  openPending.delete(data.id);clearTimeout(rec.timer);
+  if(data.type==='error')rec.reject(Error(data.message||'확장 모델 처리 실패'));
+  else if(data.type==='result')rec.resolve(data.result);
+ });
+ w.addEventListener('error',event=>{
+  if(openWorker!==w)return;
+  console.error('open-detector-worker',event.message,event);
+  rejectAll(Error(`확장 탐지 Worker 실행 실패: ${event.message||'모듈 네트워크/CORS 오류'}`));
+ });
+ w.addEventListener('messageerror',()=>rejectAll(Error('확장 탐지 Worker 메시지 처리 오류')));
+ return w;
+}
+function callOpenWorker(type,payload,timeout){
+ const w=startOpenWorker(),id=++openSeq;
+ return new Promise((resolve,reject)=>{
+  const timer=setTimeout(()=>{
+   openPending.delete(id);
+   reject(Error(type==='init'?'모델 다운로드/초기화 시간 초과 (외부 모델 서버나 연결 확인)':'AI 분석 시간 초과'));
+  },timeout);
+  openPending.set(id,{resolve,reject,timer});
+  try{w.postMessage({type,id,...payload})}catch(e){clearTimeout(timer);openPending.delete(id);reject(e)}
+ });
+}
+async function loadClip(){
+ const modelId=OPEN_DETECTOR_MODELS.mobileclip;
+ if(clip&&openLoadedModelId===modelId)return clip;
+ if(clipPromise&&openRequestedId===modelId)return clipPromise;
+ if(openWorker)stopOpenWorker();
+ const generation=++openGeneration;
+ openFailure=null;openRequestedId=modelId;
+ showOpenStatus(`${OPEN_MODEL_LABELS[config.openModel]} · 준비 중…`);
+ const task=Promise.resolve().then(()=>callOpenWorker('init',{modelId},120000)).then(()=>{
+  if(openGeneration!==generation||openRequestedId!==modelId)throw Error('이전 확장 AI 초기화가 취소되었습니다');
+  openLoadedModelId=modelId;
+  clip=(image,labels,options)=>callOpenWorker('detect',{image,labels,options},INFERENCE_TIMEOUT_MS);
+  showOpenStatus(`${OPEN_MODEL_LABELS[config.openModel]} · 준비 완료`,'ready');
   return clip;
- })();
- try{return await withDeadline(clipPromise,180000,'확장 탐지 모델 다운로드')}
- catch(e){clipPromise=null;throw e}
- finally{if(clip)clipPromise=null}
+ }).catch(e=>{
+  // No impossible missions: if the remote model cannot load, remove only expanded missions.
+  if(openGeneration===generation&&openRequestedId===modelId){stopOpenWorker();openFailure=e;
+   showOpenStatus(`확장 AI 실패: ${String(e.message||e).slice(0,90)} · 설정에서 재시도`,'failed');
+   if(chosen?.kind==='open'&&phase==='selection'){phase='idle';chosen=null;updateButtons();$('feedback').textContent='확장 AI 연결에 실패해 해당 물건을 제외했어요. 다시 미션을 뽑아 주세요.';}
+   console.error('확장 탐지 모델 초기화 실패:',e);
+   if(phase==='idle'||phase==='selection')renderMission();
+  }
+  throw e;
+ });
+ clipPromise=task;
+ return task;
 }
-// Match prompts robustly: Grounding DINO may drop the terminating full stop.
-function normalizeObjectLabel(s){return String(s||'').toLowerCase().trim().replace(/[.!]+$/,'').replace(/\s+/g,' ')}
-function openLabelToObject(label){return OPEN.find(o=>normalizeObjectLabel(o.prompt)===normalizeObjectLabel(label))}
-// Deliberately compare a target to related distractors, not nine expensive classes
-// on every webcam frame. The full catalogue is still available for diagnostics.
-const CONFUSABLES={pencil:['pen','eraser'],pen:['pencil','eraser'],eraser:['pencil','pen'],
- a4paper:['box','eraser'],box:['a4paper','basket'],jump_rope:['basket','shuttlecock'],
- basket:['box','jump_rope'],shuttlecock:['jump_rope','pencil'],traffic_cone:['box','basket']};
-function openCandidates(target,all=false){
- if(all||!target||target.kind!=='open')return OPEN;
- const allowed=new Set([target.key,...(CONFUSABLES[target.key]||[])]);
- return OPEN.filter(o=>allowed.has(o.key));
+function warmupAI(){
+ // Load sequentially on low-memory Chromebooks: no simultaneous model compilation spike.
+ // Preload happens when the page starts, NEVER when a particular roulette item appears.
+ if(config.mode==='custom'){showOpenStatus('확장 AI 사용 안 함','off');return}
+ const base=loadCoco().catch(e=>console.warn('기본 AI 사전 로딩 실패:',e));
+ if(config.clipMode==='on'&&OPEN.some(o=>config.enabled.includes(o.key))){
+  showOpenStatus('경량 확장 AI 대기 · 기본 AI 준비 후 시작','loading');
+  base.then(()=>{if(config.mode!=='custom'&&config.clipMode==='on'&&OPEN.some(o=>config.enabled.includes(o.key)))return loadClip()})
+   .catch(e=>console.warn('경량 확장 AI 사전 로딩 실패:',e));
+ }else showOpenStatus('확장 AI 사용 안 함','off');
 }
-function takeFrame(){
- const v=$('video');const c=document.createElement('canvas');
- const scale=Math.min(1,640/Math.max(v.videoWidth,v.videoHeight));
- c.width=Math.max(1,Math.round(v.videoWidth*scale));c.height=Math.max(1,Math.round(v.videoHeight*scale));
- c.getContext('2d',{willReadFrequently:true}).drawImage(v,0,0,c.width,c.height);
+// MobileCLIP classifies the item held at the camera centre, rather than predicting bounding boxes.
+// Every request compares ALL classes, including empty-background examples, not only the chosen item.
+function openLabelToObject(label){return OPEN.find(o=>o.key===label)}
+function takeFrame(source=null){
+ const v=source||$('video');const w=v.videoWidth||v.width,h=v.videoHeight||v.height;
+ if(!w||!h)throw Error('카메라 영상이 준비되지 않았습니다.');
+ const c=document.createElement('canvas');c.width=256;c.height=256;
+ const side=Math.min(w,h)*.85;
+ c.getContext('2d').drawImage(v,(w-side)/2,(h-side)/2,side,side,0,0,256,256);
  return c;
 }
 async function detectOpenObjects(sourceCanvas=null,target=chosen,all=false){
- const requestedModel=OPEN_DETECTOR_MODELS[config.openModel]||OPEN_DETECTOR_MODELS.dino;
+ const requestedModel=OPEN_DETECTOR_MODELS.mobileclip;
  const detector=await loadClip();
- if(openLoadedModelId!==requestedModel)throw Error('확장 탐지 모델 설정이 바뀌었습니다. 다시 시도하세요.');
- const candidates=openCandidates(target,all);
- // Grounding DINO requires lower-case phrases with a period; OWL-ViT accepts them too.
- const labels=candidates.map(o=>normalizeObjectLabel(o.prompt)+'.');
- if(!labels.length)return [];
- const canvas=sourceCanvas||takeFrame();
- const result=await detector(canvas.toDataURL('image/jpeg',.84),labels,{threshold:.16});
- const scaleX=sourceCanvas?1:$('video').videoWidth/canvas.width;
- const scaleY=sourceCanvas?1:$('video').videoHeight/canvas.height;
- return (Array.isArray(result)?result:[]).map(r=>{
-  const item=openLabelToObject(r.label),b=r.box||{};
-  const xmin=Number(b.xmin)||0,ymin=Number(b.ymin)||0;
-  const xmax=Number(b.xmax)||0,ymax=Number(b.ymax)||0;
-  return {key:item?.key||'__other__',label:r.label,score:Number(r.score)||0,
-   bbox:[xmin*scaleX,ymin*scaleY,Math.max(0,xmax-xmin)*scaleX,Math.max(0,ymax-ymin)*scaleY]};
- }).filter(r=>r.bbox[2]>8&&r.bbox[3]>8&&Number.isFinite(r.score))
- .sort((a,b)=>b.score-a.score);
+ if(openLoadedModelId!==requestedModel)throw Error('확장 AI 설정이 변경되었습니다. 다시 시도하세요.');
+ const image=takeFrame(sourceCanvas).toDataURL('image/jpeg',.78);
+ const begin=performance.now();
+ const result=await detector(image,[],{});
+ lastOpenInferenceMs=Math.round(performance.now()-begin);openPredictionCount++;
+ // Model scores are relative ranking values, not calibrated probabilities.
+ const normalized=(Array.isArray(result)?result:[]).filter(r=>r&&Number.isFinite(r.score)&&Number.isFinite(r.similarity)).sort((a,b)=>b.score-a.score);
+ const top=normalized[0],runner=normalized[1];
+ const confident=top&&top.label!=='__none__'&&top.similarity>=.18&&top.score>=.38&&top.score-(runner?.score||0)>=.08;
+ return normalized.filter(r=>r.label!=='__none__').map(r=>({
+  key:r.label,label:r.label,score:r.score,
+  similarity:r.similarity,verified:confident&&r.label===top.label,bbox:null
+ }));
 }
 async function startCamera(){
  if(isLiveCamera())return true;
@@ -398,7 +460,7 @@ function stopCamera(){
  const c=$('overlay');c.getContext('2d').clearRect(0,0,c.width,c.height);
 }
 function drawBoxes(preds){const cn=$('overlay'),v=$('video');if(!v.videoWidth)return;if(cn.width!==v.videoWidth)cn.width=v.videoWidth;if(cn.height!==v.videoHeight)cn.height=v.videoHeight;const c=cn.getContext('2d');c.clearRect(0,0,cn.width,cn.height);c.lineWidth=4;c.font=`bold ${Math.max(16,cn.width/45)}px system-ui`;for(const p of preds.filter(p=>p.score>.38)){let [x,y,w,h]=p.bbox;const isHit=(chosen?.kind==='coco'&&p.class===chosen.key)||(chosen?.kind==='open'&&p.class===chosen.name);c.strokeStyle=isHit?'#42ff96':'#5deeff';c.fillStyle=isHit?'#42ff96':'#5deeff';c.strokeRect(x,y,w,h);let label=`${p.class} ${Math.round(p.score*100)}%`;c.fillText(label,x+5,Math.max(28,y-8))}}
-function readTarget(){if(!chosen||phase!=='playing'||performance.now()-lastInferenceAt>PREDICTION_STALE_MS)return false;let now=performance.now(),ok=false,confidence=0,label='';if(chosen.kind==='coco'&&config.mode!=='custom'){const m=lastPred.filter(p=>p.class===chosen.key).sort((a,b)=>b.score-a.score)[0];if(m){ok=m.score>=.58;confidence=m.score;label=m.class}}if(chosen.kind==='custom'&&config.mode!=='general'){const p=lastCustom[0];if(p&&p.classIndex===chosen.id&&(knn?.getClassExampleCount()?.[chosen.id]||0)>=MIN_SAMPLES&&(knn?.getClassExampleCount()?.['__background__']||0)>=MIN_SAMPLES){const rival=lastCustom[1]?.confidence||0;ok=p.confidence>=.78 && p.confidence-rival>=.20;confidence=p.confidence;label=chosen.name}}if(chosen.kind==='open'&&config.clipMode==='on'){const p=lastClip[0];if(p&&p.key===chosen.key){ok=p.score>=.25;confidence=p.score;label=chosen.name}}if(ok){if(holdKey!==chosen.key||(lastPositiveAt&&now-lastPositiveAt>(chosen.kind==='open'?OPEN_CONFIRM_MAX_GAP_MS:PREDICTION_STALE_MS))){holdKey=chosen.key;holdStart=now;confirmedFrames=0}lastPositiveAt=now;confirmedFrames++;const elapsed=now-holdStart;$('progressFill').style.width=Math.min(100,100*elapsed/(config.hold*1000))+'%';$('feedback').textContent=`${chosen.name} 판별 중… ${confirmedFrames}회 확인`;if(elapsed>=config.hold*1000&&confirmedFrames>=2)finish(true)}else{holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';$('feedback').textContent=`찾을 물건: ${chosen.name} · 카메라에 보여줘!`}return ok}
+function readTarget(){if(!chosen||phase!=='playing'||performance.now()-lastInferenceAt>PREDICTION_STALE_MS)return false;let now=performance.now(),ok=false,confidence=0,label='';if(chosen.kind==='coco'&&config.mode!=='custom'){const m=lastPred.filter(p=>p.class===chosen.key).sort((a,b)=>b.score-a.score)[0];if(m){ok=m.score>=.58;confidence=m.score;label=m.class}}if(chosen.kind==='custom'&&config.mode!=='general'){const p=lastCustom[0];if(p&&p.classIndex===chosen.id&&(knn?.getClassExampleCount()?.[chosen.id]||0)>=MIN_SAMPLES&&(knn?.getClassExampleCount()?.['__background__']||0)>=MIN_SAMPLES){const rival=lastCustom[1]?.confidence||0;ok=p.confidence>=.78 && p.confidence-rival>=.20;confidence=p.confidence;label=chosen.name}}if(chosen.kind==='open'&&config.clipMode==='on'){const p=lastClip[0];if(p&&p.key===chosen.key&&p.verified){ok=true;confidence=p.score;label=chosen.name}}if(ok){if(holdKey!==chosen.key||(lastPositiveAt&&now-lastPositiveAt>(chosen.kind==='open'?OPEN_CONFIRM_MAX_GAP_MS:PREDICTION_STALE_MS))){holdKey=chosen.key;holdStart=now;confirmedFrames=0}lastPositiveAt=now;confirmedFrames++;const elapsed=now-holdStart;$('progressFill').style.width=Math.min(100,100*elapsed/(config.hold*1000))+'%';$('feedback').textContent=`${chosen.name} 판별 중… ${confirmedFrames}회 확인`;if(elapsed>=config.hold*1000&&confirmedFrames>=2)finish(true)}else{holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';$('feedback').textContent=`찾을 물건: ${chosen.name} · ${chosen.kind==='open'?'화면 중앙에 크게 비춰줘!':'카메라에 보여줘!'}`}return ok}
 async function doPredict(){
  const predictionId=++latestPredictionId;
  if(!camReady||!$('video').videoWidth||$('video').readyState<2)throw Error('카메라에서 영상 프레임을 받지 못했습니다');
@@ -412,12 +474,12 @@ async function doPredict(){
  if(useCustom){try{await loadCustom();if(knn.getNumClasses()>=2){const emb=tf.tidy(()=>mobile.infer($('video'),true));try{const pred=await knn.predictClass(emb,3);custom=Object.entries(pred.confidences).map(([classIndex,confidence])=>({classIndex,confidence})).sort((a,b)=>b.confidence-a.confidence);msgs.push(...custom.slice(0,2).map(p=>`${classes.find(c=>c.id===p.classIndex)?.name||p.classIndex}: ${Math.round(p.confidence*100)}%`))}finally{emb.dispose()}}}catch(e){modelError('학습 AI',e);if(target?.kind==='custom')throw e}}
  if(useClip){try{
    clips=await detectOpenObjects();
-   msgs.push(...clips.slice(0,3).map(p=>`${openLabelToObject(p.label)?.name||p.label}: ${Math.round(p.score*100)}%`));
+   msgs.push(...clips.slice(0,3).map(p=>`${openLabelToObject(p.label)?.name||p.label}: 상대점수 ${Math.round(p.score*100)}%${p.verified?' ✓':''}`));
   }catch(e){modelError('확장 탐지',e);if(target?.kind==='open')throw e}}
  // Never attribute a stale inference to a different stream or a different mission.
  if(predictionId!==latestPredictionId||!camReady||cameraSession!==activeSession||stream!==activeStream||(target&&(chosen!==target||phase!=='playing'))||!['playing','selection','idle'].includes(phase))return;
  lastPred=preds;lastCustom=custom;lastClip=clips;
- drawBoxes(target?.kind==='open'?clips.map(r=>({class:openLabelToObject(r.label)?.name||r.label,score:r.score,bbox:r.bbox})):preds);
+ drawBoxes(target?.kind==='open'?[]:preds);
  lastInferenceAt=performance.now();$('detected').textContent=msgs.length?msgs[0]:'인식 물품 없음';
  if(phase==='playing')readTarget();
 }
@@ -482,7 +544,7 @@ async function runDetection(){
  }
 }
 function switchTab(id){for(const el of document.querySelectorAll('.tab-body'))el.classList.toggle('hidden',el.id!==id);for(const b of document.querySelectorAll('.tabs button'))b.classList.toggle('active',b.dataset.tab===id);if(id==='training')renderTraining()}
-function renderObjects(){let groups={};for(const o of [...COCO,...OPEN]){let g=o.group+(o.kind==='open'?' (텍스트 기반 탐지)':'');(groups[g]??=[]).push(o)}$('objectList').replaceChildren();for(const [group,objects] of Object.entries(groups)){let h=document.createElement('strong');h.style.gridColumn='1/-1';h.textContent=group;$('objectList').appendChild(h);for(const o of objects){let l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.checked=config.enabled.includes(o.key);i.onchange=()=>{if(i.checked)config.enabled.push(o.key);else config.enabled=config.enabled.filter(x=>x!==o.key);saveConfig()};l.append(i,document.createTextNode(`${o.emoji} ${o.name}`));$('objectList').appendChild(l)}}}
+function renderObjects(){let groups={};for(const o of [...COCO,...OPEN]){let g=o.group+(o.kind==='open'?' (화면 중앙 물건 분류)':'');(groups[g]??=[]).push(o)}$('objectList').replaceChildren();for(const [group,objects] of Object.entries(groups)){let h=document.createElement('strong');h.style.gridColumn='1/-1';h.textContent=group;$('objectList').appendChild(h);for(const o of objects){let l=document.createElement('label'),i=document.createElement('input');i.type='checkbox';i.checked=config.enabled.includes(o.key);i.onchange=()=>{if(i.checked)config.enabled.push(o.key);else config.enabled=config.enabled.filter(x=>x!==o.key);saveConfig();if(o.kind==='open'){if(i.checked)warmupAI();else if(!OPEN.some(item=>config.enabled.includes(item.key))){stopOpenWorker();openFailure=null;showOpenStatus('확장 AI 사용 안 함','off')}}};l.append(i,document.createTextNode(`${o.emoji} ${o.name}`));$('objectList').appendChild(l)}}}
 function renderTraining(){let container=$('trainingList');container.replaceChildren();for(const c of classes){let row=document.createElement('div');row.className='train-row';let title=document.createElement('strong');title.textContent=`${c.name} (${c.count||0}장 · ${c.count>=MIN_SAMPLES?'예시 충족':'최소 '+MIN_SAMPLES+'장 필요'})`;let add=document.createElement('button');add.className='btn cyan';add.textContent='📷 현재 화면 학습';add.onclick=()=>trainSample(c.id);let toggle=document.createElement('button');toggle.className='btn secondary';toggle.textContent=c.enabled===false?'미션에 포함':'미션에서 제외';toggle.onclick=()=>{c.enabled=c.enabled===false;persistClasses();renderTraining()};let del=document.createElement('button');del.className='btn secondary';del.textContent='삭제';del.onclick=async()=>{
  if(!window.confirm('이 물품의 학습을 삭제할까요?'))return;
  if(!knn && !Number(c.count||0)){
@@ -539,8 +601,8 @@ function openDb(){return new Promise((resolve,reject)=>{if(!('indexedDB' in wind
 async function idbGet(key){const db=await openDb();return new Promise((res,rej)=>{const tx=db.transaction('data','readonly');const r=tx.objectStore('data').get(key);r.onsuccess=()=>res(r.result||null);r.onerror=()=>rej(r.error);tx.oncomplete=()=>db.close()})}
 async function idbSet(key,value){const db=await openDb();return new Promise((res,rej)=>{const tx=db.transaction('data','readwrite');tx.objectStore('data').put(value,key);tx.oncomplete=()=>{db.close();res()};tx.onerror=()=>rej(tx.error)})}
 function updateFields(){for(let id of ['mode','clipMode','openModel','duration','hold','rerollCount'])$(id).value=config[id];$('tts').checked=config.tts;$('autoReturn').checked=config.autoReturn}
-function commitFields(){if(phase==='playing'||phase==='preparing'){pauseForInferenceError('설정이 변경되어 미션을 중단했어요. 다시 시작해 주세요.')}invalidatePredictions();const formerModel=config.openModel;for(let id of ['mode','clipMode','openModel'])config[id]=$(id).value;if(config.openModel!==formerModel){clip=null;openLoadedModelId='';}config.duration=Math.min(180,Math.max(15,+$('duration').value||60));config.hold=Math.min(3,Math.max(.2,+$('hold').value||.65));config.rerollCount=Math.min(3,Math.max(0,+$('rerollCount').value||0));config.tts=$('tts').checked;config.autoReturn=$('autoReturn').checked;saveConfig();remainingRerolls=config.rerollCount;$('saved').textContent='설정 저장 완료';$('clock').textContent=fmt(config.duration);// Do not download a large zero-shot detector just because settings were saved.
- updateButtons()}
+function commitFields(){if(phase==='playing'||phase==='preparing'){pauseForInferenceError('설정이 변경되어 미션을 중단했어요. 다시 시작해 주세요.')}invalidatePredictions();const formerModel=config.openModel;for(let id of ['mode','clipMode','openModel'])config[id]=$(id).value;if(config.openModel!==formerModel||config.mode==='custom'||config.clipMode!=='on'){stopOpenWorker();openFailure=null;}config.duration=Math.min(180,Math.max(15,+$('duration').value||60));config.hold=Math.min(3,Math.max(.2,+$('hold').value||.65));config.rerollCount=Math.min(3,Math.max(0,+$('rerollCount').value||0));config.tts=$('tts').checked;config.autoReturn=$('autoReturn').checked;saveConfig();remainingRerolls=config.rerollCount;$('saved').textContent='설정 저장 완료';$('clock').textContent=fmt(config.duration);// Settings affecting the detector trigger a single new preload; no per-object downloads.
+ warmupAI();updateButtons()}
 function diagnosticReport(){
  const v=$('video'),track=stream?.getVideoTracks()?.[0];
  const d=[
@@ -554,13 +616,23 @@ function diagnosticReport(){
   ['COCO 모델',model?'준비됨':'아직 준비 안 됨'],
   ['MobileNet·KNN',window.mobilenet&&window.knnClassifier?'스크립트 로드됨':'스크립트 미로드'],
   ['직접학습',knn?`${knn.getNumClasses()}개 분류 준비됨`:'아직 준비 안 됨'],
-  ['확장 탐지 ('+(OPEN_MODEL_LABELS[config.openModel]||'')+')',clip?'준비됨':'아직 준비 안 됨'],
+  ['확장 분류 ('+(OPEN_MODEL_LABELS[config.openModel]||'')+')',clip?'준비됨':openFailure?'실패: '+openFailure.message:openState==='loading'?'다운로드·초기화 중':'아직 준비 안 됨'],
+  ['확장 분류 Worker',openWorker?'연결됨':'없음'],
+  ['확장 라이브러리','jsDelivr Transformers.js 3.8.1 / MobileCLIP-S0 q8 / 약 55MB' ],
+  ['렌더링 FPS(최근 약 1초)',renderFps||'측정 중'],
+  ['경량 확장 분류 시간',openPredictionCount?lastOpenInferenceMs+'ms / 마지막 1회':'분석 전'],
   ['최근 인식',lastInferenceAt?`${Math.round((performance.now()-lastInferenceAt)/1000)}초 전`:'없음'],
   ['현재 미션',chosen?.name||'없음']
  ];
  return `AI 사물 탐정 진단\n${new Date().toLocaleString('ko-KR')}\n`+d.map(([k,val])=>`${k}: ${val}`).join('\n');
 }
 $('diagnoseBtn').onclick=()=>{$('diagResult').textContent=diagnosticReport()};
+$('prepareOpenBtn').onclick=async()=>{
+ const btn=$('prepareOpenBtn');btn.disabled=true;
+ try{stopOpenWorker();openFailure=null;showOpenStatus('확장 AI 재시도 중…');await loadClip();$('testResult').textContent='✅ 경량 확장 AI 준비 완료. 카메라 중앙의 물건을 9종 중에서 분류합니다.';}
+ catch(e){$('testResult').textContent='❌ 확장 AI 준비 실패: '+e.message+'\n관리자 설정 → 환경 점검에서 원인을 확인하세요.';}
+ finally{btn.disabled=false}
+};
 $('prepareAiBtn').onclick=async()=>{
  const btn=$('prepareAiBtn');btn.disabled=true;
  $('testResult').textContent='기본 AI를 준비하는 중입니다. 최초에는 모델 다운로드가 필요합니다…';
@@ -629,17 +701,17 @@ $('photoTestBtn').onclick=async()=>{
   }
   const ms=Math.round(performance.now()-t),hit=found.find(r=>r.key===item.key);
   const others=found.filter(r=>r.key!==item.key).slice(0,4);
-  const status=hit?(hit.score>=(item.kind==='open'?.25:.58)?'정답 후보 검출':'목표 검출, 점수 낮음'):'목표 물품 검출 안 됨';
-  $('photoTestResult').textContent=`${status}\n목표: ${item.name}\n처리 시간: ${ms}ms\n목표 점수: ${hit?(hit.score*100).toFixed(1)+'%':'없음'}\n다른 감지: ${others.map(r=>r.label+' '+(r.score*100).toFixed(0)+'%').join(', ')||'없음'}\n※ 확률은 정확도 보증이 아닙니다. 같은 장소에서 다른 물건 사진도 비교하세요.`;
+  const status=hit?((item.kind==='open'?hit.verified:hit.score>=.58)?'정답 후보 판별':'목표 순위 낮음 (재촬영 필요)'):'목표 물품 판별 안 됨';
+  $('photoTestResult').textContent=`${status}\n목표: ${item.name}\n처리 시간: ${ms}ms\n목표 점수: ${hit?(hit.score*100).toFixed(1)+'%':'없음'}\n다른 감지: ${others.map(r=>(openLabelToObject(r.label)?.name||r.label)+' '+(r.score*100).toFixed(0)+'%').join(', ')||'없음'}\n※ 확률은 정확도 보증이 아닙니다. 같은 장소에서 다른 물건 사진도 비교하세요.`;
  }catch(e){$('photoTestResult').textContent='실제 모델 검사 실패: '+String(e?.message||e)}
  finally{aiBusy=false;$('photoTestBtn').disabled=false}
 };
 $('liveCheckBtn').onclick=verifyRealCameraAndModel;
 $('copyDiagBtn').onclick=async()=>{const report=diagnosticReport();try{await navigator.clipboard.writeText(report);$('diagResult').textContent=report+'\n\n클립보드 복사 완료'}catch{$('diagResult').textContent=report+'\n\n복사 불가: 위 내용을 직접 복사하세요'}};
 $('startBtn').onclick=()=>{unlockSound();return startSelection()};$('rerollBtn').onclick=()=>{unlockSound();if(phase==='selection'&&remainingRerolls>0&&pool().length>1){remainingRerolls--;const before=chosen.key;spin(before)}};$('confirmBtn').onclick=()=>{unlockSound();playSfx('tap',.65);return confirm()};$('resetBtn').onclick=resetGame;$('resultAgain').onclick=()=>{playSfx('tap');resetGame()};
-$('camBtn').onclick=()=>{playSfx('camera',.55);return camReady?stopCamera():startCamera()};$('trainCamBtn').onclick=()=>camReady?stopCamera():startCamera();$('settingsBtn').onclick=()=>{updateFields();renderObjects();renderTraining();$('settings').showModal()};$('closeSettings').onclick=()=>$('settings').close();$('saveBtn').onclick=()=>{commitFields();$('settings').close()};document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));$('allOff').onclick=()=>{config.enabled=[];saveConfig();renderObjects()};$('allOn').onclick=()=>{config.enabled=[...RECOMMENDED];saveConfig();renderObjects()};$('soundBtn').onclick=()=>{unlockSound();const newState=!(config.tts||config.sfx);config.tts=newState;config.sfx=newState;saveConfig();refreshSoundUI();if(!config.tts&&'speechSynthesis'in window)speechSynthesis.cancel();if(newState)playSfx('tap')};$('fullBtn').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen?.().catch(()=>{})};
+$('camBtn').onclick=()=>{playSfx('camera',.55);return camReady?stopCamera():startCamera()};$('trainCamBtn').onclick=()=>camReady?stopCamera():startCamera();$('settingsBtn').onclick=()=>{updateFields();renderObjects();renderTraining();$('settings').showModal()};$('closeSettings').onclick=()=>$('settings').close();$('saveBtn').onclick=()=>{commitFields();$('settings').close()};document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));$('allOff').onclick=()=>{config.enabled=[];saveConfig();stopOpenWorker();openFailure=null;showOpenStatus('확장 AI 사용 안 함','off');renderObjects()};$('allOn').onclick=()=>{config.enabled=[...RECOMMENDED];saveConfig();renderObjects();warmupAI()};$('soundBtn').onclick=()=>{unlockSound();const newState=!(config.tts||config.sfx);config.tts=newState;config.sfx=newState;saveConfig();refreshSoundUI();if(!config.tts&&'speechSynthesis'in window)speechSynthesis.cancel();if(newState)playSfx('tap')};$('fullBtn').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen?.().catch(()=>{})};
 $('addClass').onclick=()=>{const name=$('trainName').value.trim();if(!name)return alert('물건 이름을 입력해 주세요');if(classes.some(c=>c.name===name))return alert('같은 이름이 이미 있어요');const id='custom_'+Date.now()+'_'+Math.random().toString(36).slice(2,5);classes.push({id,key:id,name,desc:$('trainDesc').value.trim()||`찾아야 할 물건: ${name}`,emoji:'📦',count:0,enabled:true});persistClasses();$('trainName').value='';$('trainDesc').value='';renderTraining()};
-$('testBtn').onclick=async()=>{if(aiBusy)return;if(phase==='playing'||phase==='preparing'||inferenceJob){$('testResult').textContent='미션 또는 다른 AI 분석이 끝난 후 다시 시험해 주세요.';return}if(!camReady){$('testResult').textContent='카메라를 먼저 켜 주세요.';return}try{aiBusy=true;$('testResult').textContent='AI 모델을 준비하는 중…';if(config.mode!=='custom')await loadCoco();if(config.mode!=='general')await loadCustom();if(config.clipMode==='on'&&config.mode!=='custom')await loadClip();await doPredict();let lines=['기본 AI:'];lines.push(...lastPred.slice(0,8).map(p=>`• ${p.class}: ${(p.score*100).toFixed(1)}%`));lines.push('직접 학습 AI:');lines.push(...lastCustom.slice(0,5).map(p=>`• ${classes.find(c=>c.id===p.classIndex)?.name||p.classIndex}: ${(p.confidence*100).toFixed(1)}%`));lines.push('확장 객체 탐지:');lines.push(...lastClip.slice(0,5).map(p=>`• ${p.label}: ${(p.score*100).toFixed(1)}%`));$('testResult').textContent=lines.join('\n')}catch(e){$('testResult').textContent=e.message}finally{aiBusy=false}};
+$('testBtn').onclick=async()=>{if(aiBusy)return;if(phase==='playing'||phase==='preparing'||inferenceJob){$('testResult').textContent='미션 또는 다른 AI 분석이 끝난 후 다시 시험해 주세요.';return}if(!camReady){$('testResult').textContent='카메라를 먼저 켜 주세요.';return}try{aiBusy=true;$('testResult').textContent='경량 AI 모델을 준비하는 중…';if(config.mode!=='custom')await loadCoco();if(config.mode!=='general')await loadCustom();if(config.clipMode==='on'&&config.mode!=='custom')await loadClip();await doPredict();let lines=['기본 AI:'];lines.push(...lastPred.slice(0,8).map(p=>`• ${p.class}: ${(p.score*100).toFixed(1)}%`));lines.push('직접 학습 AI:');lines.push(...lastCustom.slice(0,5).map(p=>`• ${classes.find(c=>c.id===p.classIndex)?.name||p.classIndex}: ${(p.confidence*100).toFixed(1)}%`));lines.push('확장 객체 탐지:');lines.push(...lastClip.slice(0,5).map(p=>`• ${p.label}: ${(p.score*100).toFixed(1)}%`));$('testResult').textContent=lines.join('\n')}catch(e){$('testResult').textContent=e.message}finally{aiBusy=false}};
 $('exportData').onclick=async()=>{try{const data={app:'ai-object-detective',version:1,classes,training:await idbGet('training')};const blob=new Blob([JSON.stringify(data)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='AI_사물탐정_학습백업.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)}catch(e){alert(e.message)}};
 $('importData').onchange=async e=>{let f=e.target.files?.[0];if(!f)return;try{const data=JSON.parse(await f.text());if(data.app!=='ai-object-detective'||!Array.isArray(data.classes))throw Error('올바른 학습 백업 파일이 아닙니다');if(!window.confirm('기존 학습 데이터를 새 백업으로 대체할까요?'))return;if(!data.training||typeof data.training!=='object'||!data.training.dataset||typeof data.training.dataset!=='object')throw Error('학습 데이터가 없는 백업입니다');
  const importedClasses=data.classes.filter(c=>c&&typeof c.id==='string'&&c.id.startsWith('custom_')&&typeof c.name==='string'&&c.name.length<=40&&typeof c.desc==='string'&&c.desc.length<=200);
@@ -654,4 +726,4 @@ $('sfx').onchange=()=>{config.sfx=$('sfx').checked;saveConfig();refreshSoundUI()
 $('sfxVolume').oninput=()=>{config.sfxVolume=Number($('sfxVolume').value);saveConfig()};
 $('sfxTest').onclick=()=>{unlockSound();playSfx('success')};
 document.addEventListener('pointerdown',unlockSound,{once:true,passive:true});
-resetGame();refreshSoundUI();window.addEventListener('beforeunload',()=>{stopCamera();if('speechSynthesis'in window)speechSynthesis.cancel()});
+resetGame();refreshSoundUI();warmupAI();window.addEventListener('beforeunload',()=>{stopOpenWorker();stopCamera();if('speechSynthesis'in window)speechSynthesis.cancel()});
