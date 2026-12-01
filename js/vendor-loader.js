@@ -9,7 +9,10 @@
   mobilenet:{global:'mobilenet',version:'@tensorflow-models/mobilenet@2.1.1/dist/mobilenet.min.js'},
   knn:{global:'knnClassifier',version:'@tensorflow-models/knn-classifier@1.2.6/dist/knn-classifier.min.js'}
  };
- const inFlight=new Map();
+ const inFlight=new Map(),sources={};
+ const localFiles={tf:'tf.min.js',mobilenet:'mobilenet.min.js',knn:'knn-classifier.min.js'};
+ let localCheck;
+ function localPack(){return localCheck ||= (async()=>{try{const response=await fetch('vendor/ai/ready.json',{cache:'no-cache',signal:AbortSignal.timeout(3500)});if(!response.ok)return false;const m=await response.json();return m.format==='detective-mobilenet-v2-050-tfjs4.22.0-v1';}catch{return false}})();}
  const hosts=['https://cdn.jsdelivr.net/npm/','https://unpkg.com/'];
  function script(url,timeout=18000){
   return new Promise((resolve,reject)=>{
@@ -27,10 +30,11 @@
   if(inFlight.has(name))return inFlight.get(name);
   const task=(async()=>{
    const errors=[];
+   if(localFiles[name]&&await localPack()){try{onProgress?.(`${name} 사이트 내 파일 로딩 중`);await script('vendor/ai/'+localFiles[name]);if(window[spec.global]){sources[name]='사이트 내 파일';return window[spec.global]}}catch(e){errors.push('사이트 내 파일: '+e.message)}}
    for(const host of hosts){
     const address=host+spec.version;
     onProgress?.(`${name} 다운로드 중 (${new URL(host).hostname})`);
-    try{await script(address);if(window[spec.global])return window[spec.global];throw Error('스크립트 실행 결과 없음')}
+    try{await script(address);if(window[spec.global]){sources[name]=new URL(host).hostname;return window[spec.global]}throw Error('스크립트 실행 결과 없음')}
     catch(e){errors.push(`${new URL(host).hostname}: ${e.message}`)}
    }
    throw Error(`${name} 다운로드 실패. 인터넷/학교망 CDN 차단 확인. ${errors.join(' / ')}`);
@@ -39,7 +43,7 @@
   try{return await task}finally{inFlight.delete(name)}
  }
  window.DetectiveVendors={
-  requireLib,
+  requireLib,localPack,sources,
   async ensure(names,onProgress){for(const n of names)await requireLib(n,onProgress)},
   status(){return Object.fromEntries(Object.entries(libs).map(([k,s])=>[k,Boolean(window[s.global])]))}
  };
