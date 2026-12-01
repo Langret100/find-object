@@ -463,3 +463,54 @@ dialog{box-shadow:0 25px 100px #000d}
 
 /* Local photo inspection; no changes to game layout. */
 .photo-preview{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start;margin:12px 0;padding:12px;background:#101b39;border-radius:10px}.photo-preview canvas{width:100%;max-height:250px;object-fit:contain}.photo-preview #photoWinner{display:block;color:#96ffb9;margin-bottom:8px;overflow-wrap:anywhere}.photo-score{display:grid;grid-template-columns:4.5em minmax(0,1fr) 4em;gap:6px;align-items:center;margin:5px 0;font-size:13px}.photo-score progress{width:100%;accent-color:#64e5ab}.photo-score span:last-child{text-align:right}#photoScores>strong{display:block;margin-top:8px}@media(max-width:650px){.photo-preview{grid-template-columns:1fr}}
+
+/* v4.10 UI-only: source-aspect camera frame, no distortion or hidden crop. */
+.camera-viewport{--camera-ratio:1.7777777778;position:relative;flex:1 1 0;min-height:0;min-width:0;display:grid;place-items:center;container-type:size;}
+.camera-viewport > .camera-frame{flex:none;width:min(100cqw,calc(100cqh * var(--camera-ratio)));height:min(100cqh,calc(100cqw / var(--camera-ratio)))!important;min-height:0!important;min-width:0;aspect-ratio:auto!important;border:0;outline:2px solid #71eaff;outline-offset:-2px;border-radius:14px;overflow:hidden;box-shadow:none;}
+.camera-viewport #video,.camera-viewport #overlay{inset:0;width:100%;height:100%;object-fit:contain;object-position:center;}
+.camera-viewport .feedback{max-width:92%;width:max-content;left:50%;transform:translateX(-50%);bottom:10px;padding:6px 14px;}
+.camera-viewport .camera-frame:before,.camera-viewport .camera-frame:after{width:clamp(14px,3vw,32px);height:clamp(14px,3vw,32px);}
+/* Keep all four rankings readable, and reserve room for the mascot instead of covering controls. */
+@media(min-width:1100px){
+ .columns{grid-template-columns:minmax(0,42fr) minmax(0,58fr);gap:16px;}
+ .right{gap:8px;}
+ .mission-line .label{padding:5px 12px;font-size:clamp(13px,1vw,18px);}
+ .mission-line .target-body{min-height:0;padding:6px 12px;gap:10px;}
+ .mission-line #targetEmoji{font-size:clamp(34px,3vw,54px);width:clamp(42px,3.3vw,60px);height:clamp(42px,3.3vw,60px);flex-shrink:0;}
+ .mission-line .target-body p{margin:3px 0;font-size:clamp(11px,.85vw,15px);}
+ .mission-line .timer-card{gap:1px;padding:6px;}
+ .mission-line .timer-card strong{font-size:clamp(30px,3vw,54px);line-height:1.1;}
+ .camera-card{padding:9px 12px;gap:5px;}
+ .camera-head{padding:2px 4px 0;}
+ .engine-indicator{min-height:17px;padding:0 4px;font-size:12px;line-height:1.4;}
+ .camera-bottom{min-height:0;padding:3px 0 1px;gap:12px;}
+ .camera-bottom .btn{padding:7px 15px;min-height:40px;}
+ .candidate-panel{position:relative;padding:7px clamp(80px,7.3vw,138px) 7px 10px;gap:4px;min-height:clamp(94px,10vh,110px);}
+ #candidateList{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 16px;align-content:start;}
+ .candidate-row{grid-template-columns:minmax(54px,1fr) minmax(28px,1.35fr) 43px;gap:6px;}
+ .candidate-row span,.candidate-row strong{font-size:clamp(11px,.82vw,15px);line-height:1.25;}
+ .candidate-track{height:8px;}
+ .candidate-title{font-size:clamp(12px,.9vw,16px);}
+ #candidateHint{font-size:11px;}
+ .camera-card .robot-zone{left:auto!important;right:14px;bottom:13px;width:clamp(68px,6.1vw,116px);height:clamp(76px,9.3vh,100px);overflow:hidden!important;z-index:2;}
+ .camera-card .robot-zone .robot-sprite{height:100%!important;width:auto!important;max-width:100%!important;aspect-ratio:800/889;}
+ .bottom-guide{min-height:32px;padding:4px 8px;}
+}
+/* Mobile layouts retain their existing controls; the video still fits its actual aspect. */
+@media(max-width:1099px){
+ .camera-viewport{flex:0 0 auto;height:clamp(194px,50vw,465px);}
+ .camera-viewport > .camera-frame{border-radius:10px;}
+}
+@media(max-width:700px) and (orientation:portrait){
+ .camera-viewport{flex:1 1 0;height:auto;min-height:0;}
+ .camera-viewport .feedback{font-size:10px;bottom:5px;padding:4px 8px;}
+}
+@media(max-width:950px) and (orientation:landscape) and (max-height:540px){
+ .camera-viewport{height:138px;}
+}
+/* Keep the existing mobile mascot visible without covering the camera button or scores. */
+@media(max-width:1099px){
+ .camera-card .candidate-panel{padding-right:clamp(62px,9vw,92px);}
+ .camera-card .robot-zone{left:auto!important;right:8px;bottom:8px;width:clamp(52px,8vw,82px);height:clamp(58px,9vw,92px);overflow:hidden!important;z-index:2;}
+ .camera-card .robot-zone .robot-sprite{width:auto!important;height:100%!important;max-width:100%!important;aspect-ratio:800/889;}
+}
