@@ -557,7 +557,7 @@ async function startCamera(){
   let acquired=null;
   try{
    if(!navigator.mediaDevices?.getUserMedia)throw Error('HTTPS 또는 localhost에서 카메라를 실행해 주세요');
-   acquired=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}},audio:false});
+   acquired=await window.CameraPick.open({facingMode:'environment',width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}});
    if(session!==cameraSession){acquired.getTracks().forEach(t=>t.stop());return false}
    stream=acquired;
    $('video').srcObject=acquired;$('trainPreview').srcObject=acquired;
