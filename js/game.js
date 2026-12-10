@@ -133,6 +133,16 @@ let timeWarning30=false,timeWarning10=false;
 const isLiveCamera=()=>Boolean(camReady&&stream?.getVideoTracks()?.some(t=>t.readyState==='live')&&$('video').readyState>=2);
 function invalidatePredictions(){++latestPredictionId;lastPred=[];lastCustom=[];lastClip=[];lastLocal=[];lastInferenceAt=0;holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;}
 
+// Pick the most natural Korean voice the device offers: neural/online voices
+// (Edge "SunHi Online (Natural)", Google 한국의) before the robotic offline default.
+let koVoice=null;
+function bestKoreanVoice(){
+ if(koVoice)return koVoice;
+ const ko=('speechSynthesis'in window?speechSynthesis.getVoices():[]).filter(v=>/^ko([-_]|$)/i.test(v.lang));
+ const rank=v=>/natural|neural/i.test(v.name)?0:/online/i.test(v.name)?1:/google/i.test(v.name)?2:!v.localService?3:/yuna|sora|heami|sunhi|injoon/i.test(v.name)?4:5;
+ koVoice=ko.sort((a,b)=>rank(a)-rank(b))[0]||null;return koVoice;
+}
+if('speechSynthesis'in window)speechSynthesis.addEventListener?.('voiceschanged',()=>{koVoice=null;bestKoreanVoice()});
 // Locally bundled original sound effects: no CDN, autoplay only after a player gesture.
 const SOUND_NAMES=['tap','spin_start','spin_tick','reroll','select','camera','recognize','warning30','warning10','error','fail','success','fanfare','start'];
 const soundBank=new Map();
@@ -153,7 +163,7 @@ function setSpeech(s,force=false,speak=true){
  $('speech').textContent=s;
  if(robotSpeechTimer)clearTimeout(robotSpeechTimer);
  if(speak&&config.tts&&(force||Date.now()-lastSpeech>2500)&&'speechSynthesis'in window){
-  try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(s);u.lang='ko-KR';u.rate=1.03;u.pitch=1.12;const voices=speechSynthesis.getVoices();u.voice=voices.find(v=>v.lang==='ko-KR')||null;
+  try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(s);u.lang='ko-KR';u.rate=1.03;u.pitch=1.12;u.voice=bestKoreanVoice();
    const previous=$('robot').dataset.state;
    if(phase!=='playing'&&phase!=='spinning'&&previous!=='success'&&previous!=='fail')robot('talk');
    u.onend=()=>{if(['selection','idle'].includes(phase)&&$('robot').dataset.state==='talk')robot('idle')};
@@ -1047,3 +1057,5 @@ if(LOCAL_ONLY){
  $('tests').lastElementChild.textContent='같은 사이트에 포함된 전용 AI만 사용합니다. 외부 AI 모델로 전환하지 않습니다.';
 }
 resetGame();refreshSoundUI();warmupAI();localPreload=loadInitialTraining().then(saved=>{if(saved){validateTraining(saved);syncTrainingCounts(saved)}else{for(const c of classes)c.count=0;backgroundCount=0;}renderTraining();renderObjects();return false}).catch(e=>{console.warn('학습 저장소 확인 실패',e);$('feedback').textContent='학습 자료 확인 실패 · 관리자 설정에서 정상 백업을 가져오거나 학습 자료를 초기화해 주세요.';$('saved').textContent='학습 자료 확인 실패: '+e.message;return false});if(TRAINER_MODE)localPreload.then(async()=>{await $('settingsBtn').onclick();switchTab('training');document.body.classList.add('trainer-mode')});window.addEventListener('beforeunload',()=>{stopOpenWorker();stopCamera();if('speechSynthesis'in window)speechSynthesis.cancel()});
+// 페이지를 열면 카메라 버튼 없이 바로 켠다. 카메라가 2대 이상이면 선택 화면이 먼저 뜬다.
+if(!TRAINER_MODE)setTimeout(()=>{if(!camReady)startCamera().catch(e=>console.warn('자동 카메라 시작 실패',e))},300);
