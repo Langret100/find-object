@@ -14,8 +14,9 @@
     if(!md()?.enumerateDevices)return chosen=null;
     let cams=await listCams();
     if(!cams.length)return chosen=null;
-    // 권한 전에는 장치 id·개수가 숨겨지므로 잠깐 권한을 받아 다시 센다.
-    if(cams.some(c=>!c.deviceId)){
+    // 권한 전에는 장치 id·이름·개수가 숨겨지므로 잠깐 권한을 받아 다시 센다.
+    // 웨일 등 일부 브라우저는 권한 전에도 id는 주고 카메라를 1대만 보여 준다 → 이름(label)으로 판단.
+    if(cams.some(c=>!c.deviceId||!c.label)){
      let tmp=null;
      try{tmp=await md().getUserMedia({video:true,audio:false})}catch(e){return chosen=null}
      finally{tmp?.getTracks().forEach(t=>t.stop())}
