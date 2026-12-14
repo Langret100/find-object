@@ -101,9 +101,10 @@ async function detectLocal(video){return localRequest('detect',{buffer:captureLo
 const RECOGNITION_MODES=Object.freeze({
  score:{label:'간편 판별 (70% 초과)',hint:'1위 점수가 70%를 초과하면 인정합니다. 별도 유사도 검사는 하지 않습니다.'},
  legacy:{label:'기존 판별 (학습 특징 유사도)',hint:'기존 물품별 학습 특징 유사도 기준을 통과한 1위를 인정합니다. 고정 점수 기준은 없습니다.'},
- balanced:{label:'균형 판별 (행사장 권장)',hint:'1위 점수가 70%를 초과하고 완화된 학습 특징 유사도 기준도 통과하면 인정합니다.'}
+ balanced:{label:'균형 판별 (행사장 권장)',hint:'1위 점수가 70%를 초과하고 완화된 학습 특징 유사도 기준도 통과하면 인정합니다. 신경망 사용 시 7종 학습 특징을 교차 확인하고 종이·휴대폰은 추가 보정합니다.'}
 });
 const normalizeRecognitionMode=mode=>Object.hasOwn(RECOGNITION_MODES,mode)?mode:'balanced';
+const CROSS_CLASS_MARGIN=.03; // Minimum opposing top-3 cosine advantage, in similarity units.
 const BALANCED_GUARD_RELAXATION=.05; // Heuristic relaxation in cosine similarity units; not a calibrated probability.
 const RECOGNITION_THRESHOLD=.70; // Strictly greater than 70%; never round before deciding.
 const PREDICTION_STALE_MS=1600;
@@ -657,13 +658,17 @@ function guardCutoff(cutoff,mode){return mode==='balanced'?Math.max(.15,cutoff-B
 function validScore(score){return Number.isFinite(score)&&score>=0&&score<=1}
 function recognitionFeedback(top,mode=config.recognitionMode){
  if(!top)return '물건을 카메라에 보여줘!';
+ if(mode==='balanced'&&top.pairConflict)return '종이인지 휴대폰인지 헷갈려요. 물건만 화면 가운데에 크게 보여줘!';
+ if(mode==='balanced'&&top.crossClassConflict)return '다른 물건과 헷갈려요. 찾은 물건만 화면 가운데에 크게 보여줘!';
  if(mode!=='legacy'&&!exceedsRecognitionThreshold(top.confidence))return '1위 점수가 70%를 넘도록 물건을 보여줘!';
  if(usesFeatureGuard(mode)&&top.featureWarning)return '물건을 조금 더 가까이 보여주거나 방향을 바꿔 줘!';
  return '물건이 잘 보이도록 다시 보여줘!';
 }
 function recognitionReason(top,mode=config.recognitionMode){
  if(!top)return '분류 결과 없음';
- if(top.accepted)return '정답 후보';
+ if(top.accepted)return top.pairCorrected?'정답 후보 · 종이/휴대폰 교차 보정':'정답 후보';
+ if(mode==='balanced'&&top.pairConflict)return '종이/휴대폰 교차 확인 불일치 · 판별 보류';
+ if(mode==='balanced'&&top.crossClassConflict)return '다른 물품의 학습 특징이 더 가까움 · 판별 보류 ('+displayName(top.crossClassConflict)+')';
  if(mode!=='legacy'&&!exceedsRecognitionThreshold(top.confidence))return '70% 초과 기준 미충족';
  if(usesFeatureGuard(mode)&&top.featureWarning)return '학습 특징 유사도 기준 미충족';
  return '1위 동점 또는 학습 기준 미충족';
@@ -678,6 +683,7 @@ function customAccept(results,id,mode=config.recognitionMode){
  const p=results[0],r=results[1],counts=knn?.getClassExampleCount()||{};mode=normalizeRecognitionMode(mode);
  if(!p||p.classIndex!==id||!RECOMMENDED.includes(id)||(counts[id]||0)<MIN_SAMPLES||!validScore(p.confidence)||(r&&(!validScore(r.confidence)||p.confidence<=r.confidence)))return false;
  if(mode!=='legacy'&&!exceedsRecognitionThreshold(p.confidence))return false;
+ if(mode==='balanced'&&(p.pairConflict||p.crossClassConflict))return false;
  if(!usesFeatureGuard(mode))return true;
  return Number.isFinite(p.featureSimilarity)&&Number.isFinite(p.featureCutoff)&&p.featureSimilarity>=guardCutoff(p.featureCutoff,mode);
 }
@@ -704,22 +710,54 @@ function readTarget(){
  }else{
   holdStart=0;holdKey='';confirmedFrames=0;lastPositiveAt=0;$('progressFill').style.width='0%';
   const top=lastCustom[0];
-  $('feedback').textContent=top?.classIndex===chosen.id&&!customAccept(lastCustom,chosen.id)?`${chosen.name} ${confidenceText(top.confidence)} · ${recognitionFeedback(top)}`:`찾을 물건: ${chosen.name} · 카메라에 보여줘!`;
+  $('feedback').textContent=(top?.pairConflict||top?.crossClassConflict)?recognitionFeedback(top):top?.classIndex===chosen.id&&!customAccept(lastCustom,chosen.id)?`${chosen.name} ${confidenceText(top.confidence)} · ${recognitionFeedback(top)}`:`찾을 물건: ${chosen.name} · 카메라에 보여줘!`;
  }
  return ok;
 }
-const featureCache=new WeakMap(), qualityProfiles=new WeakMap();
+const featureCache=new WeakMap(), qualityProfiles=new WeakMap(), paperPhoneCache=new WeakMap();
 async function normalizedTensorRows(t){let rows=featureCache.get(t);if(!rows){rows=DetectiveQuality.normalizeRows(await t.data(),t.shape[1]);featureCache.set(t,rows)}return rows}
 async function qualityProfile(t){const rows=await normalizedTensorRows(t);let cutoff=qualityProfiles.get(t);if(cutoff===undefined){cutoff=DetectiveQuality.profile(rows,t.shape[1]);qualityProfiles.set(t,cutoff)}return {rows,cutoff}}
 // One decision policy for camera, mission, manual confirmation and photo tests.
 // Skip the extra nearest-example scan in score mode; the strict modes must never silently bypass a failed guard.
+// Mean of the three nearest normalized training examples: equal evidence count per class.
+function classSupport3(q,rows){
+ let a=-1,b=-1,c=-1;
+ for(let i=0;i<rows.length;i+=q.length){let v=0;for(let j=0;j<q.length;j++)v+=q[j]*rows[i+j];if(v>a){c=b;b=a;a=v}else if(v>b){c=b;b=v}else if(v>c)c=v;}
+ return (a+b+c)/3;
+}
+async function reviewCrossClass(top,q,ds){
+ const own=ds[top.classIndex];if(!own||own.shape[0]<MIN_SAMPLES)return;
+ const ownSupport=classSupport3(q,await normalizedTensorRows(own));
+ let strongest=ownSupport,rival=null;
+ for(const [id,t] of Object.entries(ds)){
+  if(id===top.classIndex||!isEventLabel(id)||t.shape[0]<MIN_SAMPLES)continue;
+  const support=classSupport3(q,await normalizedTensorRows(t));
+  if(support>strongest){strongest=support;rival=id;}
+ }
+ if(rival&&strongest-ownSupport>=CROSS_CLASS_MARGIN)top.crossClassConflict=rival;
+}
 async function classifyFeature(raw,mode,head,policy=config.recognitionMode){
  policy=normalizeRecognitionMode(policy);
- const ds=knn.getClassifierDataset();const results=mode==='neural'?DetectiveNeural.predict(head,raw):await rankFeatures(raw,ds);const top=results[0];if(!top)return results;
+ const ds=knn.getClassifierDataset();let results=mode==='neural'?DetectiveNeural.predict(head,raw):await rankFeatures(raw,ds);
+ let q=null;const query=()=>q||(q=DetectiveQuality.unit(raw));
+ if(mode==='neural'&&policy==='balanced'&&DetectivePaperPhone.pair(results[0]?.classIndex)){
+  const p=ds[DetectivePaperPhone.PAPER],f=ds[DetectivePaperPhone.PHONE];
+  if(p&&f&&p.shape[0]>=MIN_SAMPLES&&f.shape[0]>=MIN_SAMPLES){
+   const paperRows=await normalizedTensorRows(p),phoneRows=await normalizedTensorRows(f);
+   let byPhone=paperPhoneCache.get(p);if(!byPhone){byPhone=new WeakMap();paperPhoneCache.set(p,byPhone)}
+   if(!byPhone.has(f))byPhone.set(f,DetectivePaperPhone.fit(paperRows,phoneRows,raw.length));
+   results=DetectivePaperPhone.review(results,query(),byPhone.get(f),paperRows,phoneRows);
+  }
+ }
+ const top=results[0];if(!top)return results;
  if(usesFeatureGuard(policy)){
   const t=ds[top.classIndex];
-  if(t&&t.shape[0]>=MIN_SAMPLES){const {rows,cutoff}=await qualityProfile(t);const similarity=DetectiveQuality.nearest(DetectiveQuality.unit(raw),rows);top.featureSimilarity=similarity;top.featureCutoff=cutoff;top.appliedFeatureCutoff=guardCutoff(cutoff,policy);top.featureWarning=similarity<top.appliedFeatureCutoff;}
+  if(t&&t.shape[0]>=MIN_SAMPLES){const {rows,cutoff}=await qualityProfile(t);const similarity=DetectiveQuality.nearest(query(),rows);top.featureSimilarity=similarity;top.featureCutoff=cutoff;top.appliedFeatureCutoff=guardCutoff(cutoff,policy);top.featureWarning=similarity<top.appliedFeatureCutoff;}
  }
+ // Only review a candidate that otherwise qualifies. Keep the original score and rank:
+ // conflicting evidence requests another view, never automatically accepts the rival.
+ // Similarity mode already compares all trained classes; score/legacy policies stay intact.
+ if(mode==='neural'&&policy==='balanced'&&customAccept(results,top.classIndex,policy))await reviewCrossClass(top,query(),ds);
  top.accepted=customAccept(results,top.classIndex,policy);return results;
 }
 function winnerName(id){return id==='__tie__'?'동점/보류':id==='__unknown__'?'판별 보류':displayName(id)}
