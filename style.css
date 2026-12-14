@@ -514,3 +514,20 @@ dialog{box-shadow:0 25px 100px #000d}
  .camera-card .robot-zone{left:auto!important;right:8px;bottom:8px;width:clamp(52px,8vw,82px);height:clamp(58px,9vw,92px);overflow:hidden!important;z-index:2;}
  .camera-card .robot-zone .robot-sprite{width:auto!important;height:100%!important;max-width:100%!important;aspect-ratio:800/889;}
 }
+
+/* Camera chooser lives in the browser top layer, including over teacher settings. */
+dialog.camera-picker{width:min(94vw,1100px);max-height:92dvh;padding:clamp(14px,2.4vw,30px);overflow:auto;text-align:center;background:#131c47;color:#fff;border:3px solid #71ebff;border-radius:22px;box-shadow:0 20px 80px #000d;margin:auto}
+.camera-picker::backdrop{background:#05091eea}
+.camera-picker h2{font-size:clamp(20px,2.6vw,36px);margin:0 0 8px;color:#ffed76}
+.camera-picker-tip{font-size:clamp(13px,1.3vw,19px);margin:0 0 18px;line-height:1.5;overflow-wrap:anywhere}
+.camera-picker-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,230px),1fr));gap:12px;justify-content:center}
+.camera-picker-tile{display:flex;flex-direction:column;gap:8px;align-items:center;min-width:0;padding:9px;border:2px solid #647fc9;border-radius:14px;background:#090f2d;color:white;overflow:hidden}
+.camera-picker-tile:hover,.camera-picker-tile:focus-visible{border-color:#71ebff;outline:2px solid #71ebff}
+.camera-picker-tile video{position:static;inset:auto;display:block;width:100%;height:auto;aspect-ratio:4/3;max-height:45dvh;object-fit:contain;background:#050817;border-radius:8px}
+.camera-picker-tile strong{overflow-wrap:anywhere;font-size:clamp(13px,1.25vw,18px)}
+.camera-picker-status{font-size:12px;color:#bedaff;line-height:1.4}
+.camera-picker-actions{display:flex;gap:10px;justify-content:center;margin-top:18px}
+.camera-picker-actions [hidden]{display:none!important}
+.camera-controls{display:flex;gap:5px;align-items:center;flex-shrink:0}
+.camera-controls #cameraChangeBtn{padding:6px 9px;min-width:0;white-space:nowrap}
+@media(max-width:700px){.camera-controls{flex-wrap:wrap;max-width:48%}.camera-controls #cameraChangeBtn{padding:5px 7px;font-size:11px}.camera-picker-list{grid-template-columns:repeat(auto-fit,minmax(min(100%,140px),1fr))}.camera-picker-tile video{max-height:34dvh}}

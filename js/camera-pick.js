@@ -1,65 +1,85 @@
 'use strict';
-// 카메라가 2대 이상이면 처음 켤 때 각 카메라의 실시간 화면을 보여 주고 고르게 한다.
-// 고른 카메라는 이 실행 동안 계속 쓴다. 1대 이하이면 원래 설정 그대로 연다.
-// 사용: CameraPick.open(videoConstraints) -> MediaStream (getUserMedia 대신)
+// Page-session camera selection. Never substitute another camera silently.
 (()=>{
- let chosen,pending=null;
+ let chosen=null;
  const md=()=>navigator.mediaDevices;
- const listCams=async()=>(await md().enumerateDevices()).filter(d=>d.kind==='videoinput');
- async function choose(){
-  if(chosen!==undefined)return chosen;
-  if(pending)return pending;
-  pending=(async()=>{
-   try{
-    if(!md()?.enumerateDevices)return chosen=null;
-    let cams=await listCams();
-    if(!cams.length)return chosen=null;
-    // 권한 전에는 장치 id·이름·개수가 숨겨지므로 잠깐 권한을 받아 다시 센다.
-    // 웨일 등 일부 브라우저는 권한 전에도 id는 주고 카메라를 1대만 보여 준다 → 이름(label)으로 판단.
-    if(cams.some(c=>!c.deviceId||!c.label)){
-     let tmp=null;
-     try{tmp=await md().getUserMedia({video:true,audio:false})}catch(e){return chosen=null}
-     finally{tmp?.getTracks().forEach(t=>t.stop())}
-     cams=await listCams();
-    }
-    if(cams.length<2||cams.some(c=>!c.deviceId))return chosen=null;
-    return chosen=await showPicker(cams);
-   }catch(e){return chosen=null}
-   finally{pending=null}
-  })();
-  return pending;
- }
- function showPicker(cams){
-  return new Promise(resolve=>{
-   const box=document.createElement('div'),streams=[];
-   box.setAttribute('role','dialog');box.setAttribute('aria-label','카메라 선택');
-   box.style.cssText='position:fixed;inset:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:rgba(10,18,28,.88);font-family:inherit;color:#fff';
-   const inner=document.createElement('div');inner.style.cssText='width:min(94vw,1100px);max-height:94vh;overflow:auto;text-align:center';
-   const title=document.createElement('h2');title.textContent='사용할 카메라를 골라 주세요';title.style.cssText='margin:0 0 6px;font-size:clamp(20px,2.4vw,40px)';
-   const tip=document.createElement('p');tip.textContent='화면을 누르면 그 카메라로 시작해요.';tip.style.cssText='margin:0 0 18px;opacity:.85;font-size:clamp(13px,1.2vw,20px)';
-   const list=document.createElement('div');list.style.cssText='display:flex;flex-wrap:wrap;gap:16px;justify-content:center';
-   const done=id=>{streams.forEach(s=>s.getTracks().forEach(t=>t.stop()));box.remove();resolve(id)};
-   cams.forEach((cam,i)=>{
-    const tile=document.createElement('button');tile.type='button';
-    tile.style.cssText='width:min(44vw,340px);padding:8px;border:3px solid rgba(255,255,255,.35);border-radius:14px;background:#111;color:#fff;cursor:pointer;font:inherit';
-    const v=document.createElement('video');v.muted=true;v.playsInline=true;v.autoplay=true;
-    v.style.cssText='display:block;width:100%;aspect-ratio:4/3;object-fit:cover;background:#000;border-radius:8px';
-    const label=document.createElement('div');label.textContent=cam.label||('카메라 '+(i+1));label.style.cssText='margin-top:8px;font-size:clamp(13px,1.2vw,18px);font-weight:700';
-    tile.append(v,label);tile.onclick=()=>done(cam.deviceId);list.append(tile);
-    md().getUserMedia({video:{deviceId:{exact:cam.deviceId},width:{ideal:320},height:{ideal:240}},audio:false})
-     .then(s=>{if(!box.isConnected){s.getTracks().forEach(t=>t.stop());return}streams.push(s);v.srcObject=s;v.play().catch(()=>{})})
-     .catch(()=>{label.textContent+=' (미리보기 불가)'});
-   });
-   inner.append(title,tip,list);box.append(inner);document.body.append(box);
+ const stop=s=>s?.getTracks().forEach(t=>t.stop());
+ const abortError=()=>new DOMException('카메라 연결을 취소했습니다','AbortError');
+ const check=signal=>{if(signal?.aborted)throw abortError()};
+ function request(video,signal,timeout=0){
+  check(signal);
+  return new Promise((resolve,reject)=>{
+   let done=false,timer;
+   const finish=(err,s)=>{if(done){stop(s);return}done=true;clearTimeout(timer);signal?.removeEventListener('abort',cancel);if(err)reject(err);else resolve(s)};
+   const cancel=()=>finish(abortError());
+   signal?.addEventListener('abort',cancel,{once:true});
+   if(timeout)timer=setTimeout(()=>finish(Error('카메라 응답 시간 초과')),timeout);
+   Promise.resolve().then(()=>{check(signal);return md().getUserMedia({video,audio:false})}).then(s=>finish(null,s),e=>finish(e));
   });
  }
- async function open(video){
-  const id=await choose();
-  if(id){
-   const v={...(typeof video==='object'&&video?video:{})};delete v.facingMode;v.deviceId={exact:id};
-   try{return await md().getUserMedia({video:v,audio:false})}catch(e){}
-  }
-  return md().getUserMedia({video,audio:false});
+ function constraints(video,id){const v={...(typeof video==='object'&&video?video:{})};delete v.facingMode;if(id)v.deviceId={exact:id};return v}
+ function message(e){switch(e?.name){case 'NotAllowedError':return '카메라 권한이 차단되었습니다. 주소창의 사이트 설정에서 허용해 주세요.';case 'NotFoundError':return '연결된 카메라를 찾지 못했습니다. 연결 후 다시 시도해 주세요.';case 'NotReadableError':return '카메라를 사용할 수 없습니다. 다른 앱에서 사용 중인지 확인해 주세요.';case 'OverconstrainedError':return '선택한 카메라를 사용할 수 없습니다. 다시 선택해 주세요.';default:return e?.message||'카메라 연결 실패';}}
+ async function open(video,{signal,force=false}={}){
+  check(signal);
+  if(!md()?.getUserMedia||!md()?.enumerateDevices)throw Error('HTTPS 또는 localhost에서 카메라를 실행해 주세요.');
+  if(chosen&&!force){try{return await request(constraints(video,chosen),signal,10000)}catch(e){check(signal);chosen=null}}
+  chosen=null;
+  return new Promise((resolve,reject)=>{
+   const dialog=document.createElement('dialog');dialog.className='camera-picker';dialog.setAttribute('aria-label','카메라 선택');
+   const title=document.createElement('h2');title.textContent='사용할 카메라를 골라 주세요';
+   const tip=document.createElement('p');tip.className='camera-picker-tip';tip.setAttribute('role','status');tip.textContent='카메라 접근 권한을 허용해 주세요.';
+   const list=document.createElement('div');list.className='camera-picker-list';
+   const cancel=document.createElement('button');cancel.type='button';cancel.className='btn secondary';cancel.textContent='취소';
+   const retry=document.createElement('button');retry.type='button';retry.className='btn cyan';retry.textContent='다시 검색';retry.hidden=true;
+   const footer=document.createElement('div');footer.className='camera-picker-actions';footer.append(retry,cancel);
+   dialog.append(title,tip,list,footer);document.body.append(dialog);dialog.showModal();
+   let finished=false,round=0,selecting=false,scanController=null;const streams=new Set();
+   const release=keep=>{for(const s of streams)if(s!==keep)stop(s);streams.clear()};
+   function done(error,s,id){if(finished){stop(s);return}finished=true;++round;scanController?.abort();release(s);signal?.removeEventListener('abort',onAbort);dialog.close();dialog.remove();if(error)reject(error);else{chosen=id||s?.getVideoTracks()[0]?.getSettings().deviceId||null;resolve(s)}}
+   const onAbort=()=>done(abortError());
+   signal?.addEventListener('abort',onAbort,{once:true});cancel.onclick=onAbort;dialog.addEventListener('cancel',e=>{e.preventDefault();onAbort()});
+   async function scan(){
+    const token=++round;scanController?.abort();scanController=new AbortController();const scanSignal=scanController.signal;release();list.replaceChildren();retry.hidden=true;selecting=false;
+    tip.textContent='카메라 접근 권한을 확인하고 연결된 장치를 검색하는 중…';
+    const current=()=>!finished&&token===round&&!scanSignal.aborted;
+    let probe;
+    try{
+     // Even an empty or one-device list may be privacy-filtered before permission.
+     // Acquire first, enumerate while the granted stream is still live.
+     probe=await request(video,scanSignal);if(!current()){stop(probe);return}streams.add(probe);
+     const track=probe.getVideoTracks()[0],probeId=track?.getSettings().deviceId;
+     const devices=await md().enumerateDevices();if(!current())return;
+     const cams=devices.filter(d=>d.kind==='videoinput');
+     if(!cams.length)cams.push({deviceId:probeId||'',label:track?.label||'기본 카메라'});
+     const unique=cams.filter((c,i)=>!c.deviceId||cams.findIndex(x=>x.deviceId===c.deviceId)===i);
+     const probeIndex=unique.findIndex(c=>probeId&&c.deviceId===probeId);
+     const actualIndex=probeIndex>=0?probeIndex:unique.length===1?0:-1;
+     if(actualIndex<0){stop(probe);streams.delete(probe)}
+     tip.textContent=`카메라 ${unique.length}대 · 사용할 화면을 눌러 주세요.`;
+     for(const [i,cam] of unique.entries()){
+      const tile=document.createElement('button');tile.type='button';tile.className='camera-picker-tile';
+      const v=document.createElement('video');v.muted=true;v.playsInline=true;v.autoplay=true;
+      const label=document.createElement('strong');label.textContent=cam.label||`카메라 ${i+1}`;
+      const status=document.createElement('span');status.className='camera-picker-status';status.textContent='미리보기 연결 중…';tile.append(v,label,status);list.append(tile);
+      let preview=null;
+      const attach=s=>{if(!current()||selecting){stop(s);return}preview=s;streams.add(s);v.srcObject=s;v.play().catch(()=>{});v.addEventListener('loadeddata',()=>{if(current()&&!selecting)status.textContent='선택하려면 누르세요'},{once:true});if(v.readyState>=2)status.textContent='선택하려면 누르세요';};
+      tile.onclick=async()=>{
+       if(selecting||!current())return;selecting=true;retry.hidden=true;list.querySelectorAll('button').forEach(b=>b.disabled=true);tip.textContent='선택한 카메라를 연결하는 중…';
+       // Transfer the selected live preview without closing/reopening USB devices.
+       if(preview?.getVideoTracks().some(t=>t.readyState==='live'&&!t.muted)&&v.readyState>=2){done(null,preview,cam.deviceId);return}
+       // Cameras sharing a driver may not support simultaneous previews. Close the others and explicitly open the selected one.
+       scanController.abort();release();scanController=new AbortController();
+       try{const s=await request(constraints(video,cam.deviceId),scanController.signal,10000);if(finished){stop(s);return}done(null,s,cam.deviceId)}catch(e){if(finished)return;tip.textContent=message(e);retry.hidden=false;}
+      };
+      if(i===actualIndex)attach(probe);
+      else if(cam.deviceId)request({deviceId:{exact:cam.deviceId},width:{ideal:320},height:{ideal:240},frameRate:{ideal:12}},scanSignal,8000).then(attach,e=>{if(current()&&!selecting)status.textContent='동시 미리보기 불가 · 눌러서 연결'});
+      else{status.textContent='브라우저가 장치 정보를 제공하지 않음';tile.disabled=true;}
+     }
+     retry.hidden=false;
+    }catch(e){if(!current())return;release();tip.textContent=message(e);retry.hidden=false;}
+   }
+   retry.onclick=scan;scan();
+  });
  }
- window.CameraPick={choose,open};
+ window.CameraPick={open,message,forget:()=>{chosen=null}};
 })();
